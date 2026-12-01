@@ -9,7 +9,7 @@ from compressed_tensors.quantization import (
     initialize_module_for_quantization,
     preset_name_to_scheme,
 )
-from compressed_tensors.quantization.utils import dequantize_lut_b
+from compressed_tensors.quantization.utils import dequantize_lut_b, quantize_lut_b
 
 from llmcompressor.core import State
 from llmcompressor.modifiers.gptq.lutb import GPTQLutBModifier
@@ -124,7 +124,13 @@ def test_gptq_lutb_codebooks_and_scales_survive_compression(
     torch.testing.assert_close(module.weight, expected)
 
 
-def test_delayed_gptq_lutb_accepts_column_importance():
+@pytest.mark.parametrize(
+    "scale_block_structure, expected_scale_shape",
+    [(None, (2, 2)), ([1, 32], (2, 2, 16))],
+)
+def test_delayed_gptq_lutb_accepts_column_importance(
+    scale_block_structure, expected_scale_shape
+):
     torch.manual_seed(1)
     module = torch.nn.Linear(128, 16, bias=False)
     importance = torch.linspace(0.1, 3.0, 128)
@@ -132,7 +138,7 @@ def test_delayed_gptq_lutb_accepts_column_importance():
 
     loss, qparams, fallback = quantize_weight_lut_b_delayed(
         module,
-        _lutb_args(),
+        _lutb_args(scale_block_structure),
         hessian,
         importance=importance,
     )
@@ -142,16 +148,20 @@ def test_delayed_gptq_lutb_accepts_column_importance():
     assert qparams["weight"].shape == module.weight.shape
     assert torch.isfinite(qparams["weight"]).all()
     assert qparams["weight_codebook"].shape == (2, 2, 8)
-    assert qparams["weight_scale"].shape == (2, 2)
+    assert qparams["weight_scale"].shape == expected_scale_shape
 
 
-def test_delayed_gptq_lutb_rejects_multiple_scales_per_tile():
-    module = torch.nn.Linear(64, 8, bias=False)
-    hessian = torch.eye(64)
-
-    with pytest.raises(NotImplementedError, match="one scale per codebook tile"):
-        quantize_weight_lut_b_delayed(
-            module,
-            _lutb_args([8, 2]),
-            hessian,
-        )
+def test_delayed_gptq_lutb_block32_scale_dequantizes():
+    torch.manual_seed(3)
+    module = torch.nn.Linear(128, 16, bias=False, dtype=torch.bfloat16)
+    args = _lutb_args([1, 32])
+    _, qparams, fallback = quantize_weight_lut_b_delayed(module, args, torch.eye(128))
+    assert not fallback
+    packed, codebooks, scales = quantize_lut_b(
+        qparams["weight"],
+        args,
+        qparams["weight_codebook"],
+        qparams["weight_scale"],
+    )
+    expected = dequantize_lut_b(packed, codebooks, args, scales)
+    torch.testing.assert_close(expected, qparams["weight"])
